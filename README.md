@@ -170,4 +170,4 @@ Projeto individual de **Gonçalo Pereira** (ISEC). Foram usadas as ferramentas d
 
 ## Nota académica
 
-Trabalho realizado no âmbito de uma unidade curricular. Se estás a fazer a mesma UC, usa este repositório apenas como referência: o código tem de ser teu e percebido por ti.
+100%
