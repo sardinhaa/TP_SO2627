@@ -1,0 +1,349 @@
+================================================================
+ ENTREGA-SO - GUIAO DE DEFESA (Sistemas Operativos 2026/2027)
+================================================================
+Regra de ouro: tudo o que mostrares tens de saber explicar linha a
+linha. Le o codigo uma vez com este guiao ao lado. Se nao
+perceberes uma resposta, nao a digas: volta ao ficheiro indicado.
+
+----------------------------------------------------------------
+0. PITCH DE 30 SEGUNDOS (abertura)
+----------------------------------------------------------------
+- Sistema de despacho de entregas com 4 programas: central,
+  estafeta, gerador e tarifador (este fornecido pelos docentes).
+- A central e concorrente (threads POSIX + 1 mutex) e comunica por
+  named pipes: 1 pipe para a central + 1 par por estafeta.
+- Com o tarifador comunica por 2 pipes anonimos (pipe + fork + dup2
+  + exec), uma unica instancia durante toda a execucao.
+- Garantias: no maximo 1 estafeta fica com cada entrega; prazos sem
+  espera ativa; deteccao de estafetas e da central desaparecidos em
+  menos de 10 s (medido: 1 s e 7 s); encerramento sem processos nem
+  recursos pendurados.
+
+----------------------------------------------------------------
+1. MAPA DO CODIGO (onde esta cada coisa)
+----------------------------------------------------------------
+- central.c   : main, instancia unica (lock com pid), parametros,
+                tarifador (fork/exec/pipes), ciclo da consola.
+- core.c      : coracao da central. Estado (pedidos/estafetas),
+                threads, registo, aceitacao, prazos, heartbeats,
+                encerramento, comandos estafetas/pedidos/stats/prazo.
+- console.c   : leitura e validacao dos comandos do administrador.
+- estafeta.c  : registo, poll(teclado + pipe da central), heartbeat.
+- gerador.c   : fork+setsid, gera pedidos, detecta central.
+- common.h    : mensagens (tipo[12] primeiro), constantes de timeout,
+                readfull(), username_valido().
+- central.h   : defaults/limites, CentralConfig, CentralStats.
+- makefile    : all, central, estafeta, gerador, clean.
+
+Ordem de leitura recomendada: common.h -> central.c (main) ->
+core.c (registar, tratar_aceita, thread_estafeta, limpar,
+core_encerrar) -> estafeta.c (ligar, main) -> gerador.c.
+
+----------------------------------------------------------------
+2. ARQUITETURA E TOPOLOGIA
+----------------------------------------------------------------
+- Named pipe da central (CENTRAL_PIPE): recebe "pedido" (geradores)
+  e "RegistoEst" (estafetas).
+- Par por estafeta: /tmp/ent_<user>_<pid>_r (central->estafeta) e
+  /tmp/ent_<user>_<pid>_w (estafeta->central). O pid evita colisoes.
+  Quem os cria: o estafeta (mkfifo) antes de se registar; a central
+  apaga-os quando o estafeta sai/desaparece; o estafeta tambem.
+- Threads da central:
+  - principal: consola do administrador
+  - pipe: le CENTRAL_PIPE (pedidos e registos)
+  - uma por estafeta: le o pipe desse estafeta
+  - prazos: 1 thread, dorme ate ao prazo mais proximo
+  - heartbeats: envia hb e verifica timeouts (1 vez por segundo)
+- A central NAO usa select/poll (proibido). O estafeta usa poll
+  (permitido) para teclado + pipe da central.
+- Estruturas: Pedido g_ped[50] (30 por atribuir + 20 em curso) e
+  Estafeta g_est[20]. Arrays fixos: o enunciado manda simplificar.
+- Estados: por atribuir / em curso sao guardados; concluido,
+  expirado e perdido sao terminais -> o pedido e apagado e so os
+  contadores (CentralStats) registam.
+
+----------------------------------------------------------------
+3. FLUXO COMPLETO (para explicar com um exemplo)
+----------------------------------------------------------------
+1) Gerador envia MsgPedido ("pedido", "4001 isec casa 2.4").
+2) Thread do pipe le o tipo (12 bytes) e depois o resto; chama
+   processar_pedido: tarifa (mutex do tarifador), regista com limite
+   = agora + prazo, anuncia a todos os estafetas LIVRES.
+3) Estafeta mostra o anuncio. Colaborador escreve "aceita 4001".
+4) Thread desse estafeta (na central) toma o mutex e decide: so o
+   primeiro fica com o pedido; os outros recebem "ja atribuido".
+5) "entregue": pedido concluido, ganhos e faturado sobem, estafeta
+   livre.
+6) Se ninguem aceitar dentro do prazo: a thread de prazos expira o
+   pedido (contador expirados).
+7) "sai" com entrega em curso: pedido volta a "por atribuir" com o
+   prazo que restava quando foi aceite e e anunciado de novo.
+8) Estafeta morre sem avisar: perdido (contador perdidos).
+
+----------------------------------------------------------------
+4. REGISTO DO ESTAFETA (handshake, evita bloqueios nos open)
+----------------------------------------------------------------
+- Estafeta: mkfifo dos 2 pipes -> abre a LEITURA (O_RDONLY|
+  O_NONBLOCK) -> abre CENTRAL_PIPE (O_WRONLY|O_NONBLOCK) -> envia
+  RegistoEst -> poll com timeout de 5 s a espera da resposta.
+- Se a central nao existe: o open falha (ENOENT/ENXIO) e o estafeta
+  informa e termina. Nao fica bloqueado.
+- Central: abre o pipe de resposta O_WRONLY|O_NONBLOCK (o leitor ja
+  existe, por isso nao bloqueia), valida (username valido e unico,
+  limite, nomes sob /tmp/ent_), abre o pipe de leitura O_RDWR e
+  responde RESP_OK ou RESP_ERRO.
+- So depois do OK o estafeta abre o pipe de escrita (a central ja
+  o tem aberto, nao bloqueia).
+- Resposta curta se perguntarem porque: "ordem fixa de aberturas,
+  sempre com o leitor aberto antes do escritor, evita o deadlock
+  classico de open() em FIFOs".
+
+----------------------------------------------------------------
+5. PERGUNTAS DIFICEIS (resposta curta + onde esta no codigo)
+----------------------------------------------------------------
+P: Porque abres os pipes de leitura da central com O_RDWR?
+
+- Para o open nao bloquear e para nunca receber EOF quando os
+  geradores/estafetas fecham. Sem , a thread do
+  pipe da central recebia EOF cada vez que o ultimo gerador saia.
+- Contrapartida: a morte do estafeta ja nao se ve por EOF; por isso
+  existe o heartbeat. (core.c: core_iniciar e registar)
+
+P: Porque as escritas da central para os estafetas sao O_NONBLOCK?
+- Para a central nunca ficar presa num write a um estafeta parado.
+  Se der EPIPE (estafeta fechou) ou EAGAIN (pipe cheio, nao le), o
+  estafeta e dado como desaparecido. (core.c: enviar)
+- E isto que evita o bloqueio circular central<->estafeta.
+
+P: As escritas sob o mutex nao podem bloquear?
+- Nao: sao nao bloqueantes e as mensagens sao pequenas. Por isso
+  posso escrever com o mutex tomado, o que mantem a ordem das
+  mensagens e a coerencia com o estado.
+
+P: O que e PIPE_BUF e porque importa?
+- Escritas ate PIPE_BUF (4096 bytes em Linux) sao atomicas. Todas as
+  minhas mensagens sao structs de tamanho fixo muito menores, por
+  isso varios geradores/estafetas escrevem no mesmo pipe sem se
+  misturarem.
+
+P: Como lês mensagens de tamanhos diferentes no mesmo pipe?
+- Todas comecam por char tipo[12]. Leio primeiro 12 bytes, comparo
+  com "pedido"/"RegistoEst" e leio o resto da struct certa
+  (readfull repete o read ate ter todos os bytes). (core.c:
+  thread_pipe)
+
+P: Como garantes que so um estafeta fica com o pedido?
+- O aceita e tratado numa unica seccao critica com o mutex: verifica
+  se o estafeta esta livre, se o pedido existe, se ainda esta por
+  atribuir e se o prazo nao acabou; so depois muda o estado do
+  pedido E do estafeta. A segunda aceitacao ve o pedido "em curso".
+  (core.c: tratar_aceita)
+
+P: E se a aceitacao chega no momento em que o prazo acaba?
+- Dentro da seccao critica comparo limite_ms com o relogio: se ja
+  passou, expiro o pedido ali (expirar_locked) e respondo "expirou".
+  Nunca ha estafeta ocupado sem pedido nem pedido sem dono.
+
+P: Como distingues "expirou" de "nao existe"?
+- Guardo os ultimos 30 ids expirados num array circular
+  (g_expirados). Se o id esta la, expirou.
+
+P: Porque um unico mutex?
+- Seccoes criticas curtas e coerencia entre pedidos, estafetas e
+  contadores. Com um so mutex nao ha ordem de locks, logo nao ha
+  deadlock entre mutexes. Seria limitacao com muitos estafetas; com
+  20 nao.
+
+P: Como geres os prazos? (o enunciado proibe espera ativa)
+- 1 thread com pthread_cond_timedwait ate ao prazo mais proximo. E
+  acordada por variavel de condicao quando aparece ou volta um
+  pedido. Sem pedidos dorme sem limite. (core.c: thread_prazo)
+- Alternativas que descartei: 1 thread por pedido (ate 30 threads
+  paradas, tenho de as cancelar ao aceitar); timers/alarm (sinais
+  assincronos, muito mais complexo).
+
+P: Porque CLOCK_MONOTONIC?
+- Nao e afetado se a hora do sistema mudar. Configurei as variaveis
+  de condicao com pthread_condattr_setclock(CLOCK_MONOTONIC).
+
+P: Como detectas um estafeta desaparecido? (precisao 10 s)
+- Heartbeat: o estafeta envia "hb" de 2 em 2 s; a thread de
+  heartbeats verifica de 1 em 1 s; passados 6 s sem mensagens ->
+  desaparecido. Pior caso ~7 s. Alem disso, o hb que a central lhe
+  envia da EPIPE se o processo morreu (medido: 1 s com kill -9).
+- Justificacao: custo minimo, sem processos/threads extra e serve
+  nos dois sentidos.
+
+P: E o estafeta, como sabe que a central desapareceu?
+- Pipe central->estafeta tem a central como unico escritor: se
+  morre, o estafeta recebe EOF de imediato. Se a central so parar
+  (SIGSTOP), o estafeta mede 6 s sem mensagens e termina (medido
+  7 s). Se o write falhar com EPIPE, termina logo.
+
+P: Porque a libertacao do estafeta e sempre feita na thread dele?
+- Essa thread e dona do descritor de leitura. Se outra thread o
+  fechasse enquanto esta bloqueada num read, seria uma corrida. As
+  outras threads so MARCAM a remocao (a_remover + motivo) e
+  acordam a thread escrevendo-lhe uma mensagem interna no pipe
+  ("morto"). (core.c: marcar e limpar)
+
+P: Como acordas uma thread bloqueada num read?
+- Como o pipe esta aberto em O_RDWR, a propria central lhe escreve
+  uma mensagem. A thread acorda, ve a_remover e liberta tudo.
+
+P: O que acontece ao pedido de um estafeta que sai/desaparece?
+- sai -> volta a "por atribuir" com o prazo restante.
+- desapareceu sem avisar -> perdido (contador). (core.c: limpar)
+
+P: Como evitas o "ring of death" / bloqueio circular?
+- (1) writes da central nao bloqueantes; (2) leituras em threads
+  separadas por estafeta, nunca uma thread a ler e escrever ao mesmo
+  tempo para o mesmo par; (3) ordem fixa nas aberturas.
+
+P: Porque nao usaste um processo proxy?
+- O enunciado limita os named pipes a topologia dada (mais pipes
+  pode ser penalizado) e a decisao atomica das aceitacoes tem de
+  estar onde esta o estado, na central. Um proxy so moveria o
+  problema e criaria uma segunda fonte de inconsistencia.
+
+P: Como lidas com SIGINT?
+- sigaction sem SA_RESTART: o read da consola e interrompido. O
+  handler so poe uma flag sig_atomic_t. Bloqueio SIGINT nas threads
+  (pthread_sigmask antes de as criar) para ser sempre a thread
+  principal a receber. Depois chamo o encerramento ordeiro.
+
+P: Como e o encerramento?
+- Marca fim (g_fim, atomico), envia RESP_ENCERRA a todos os
+  estafetas, acorda as threads, espera que todos os estafetas sejam
+  libertados, acorda a thread do pipe com uma mensagem "fim", faz
+  pthread_join das 3 threads, fecha a escrita para o tarifador
+  (EOF no stdin dele), waitpid, apaga pipe e lock. (core_encerrar)
+
+P: Como evitas zombies?
+- waitpid ao tarifador no encerramento (e quando o exec falha).
+  Threads de estafeta sao detached; esperamos por elas com a
+  variavel de condicao g_cv_fim ate g_n_est chegar a 0.
+
+P: Como detectas que o exec do tarifador falhou?
+- Pipe auxiliar com FD_CLOEXEC: se o exec corre bem fecha-se sozinho
+  e o pai le EOF; se falha, o filho escreve o errno e o pai le-o,
+  faz waitpid e termina. (central.c: tarifador_iniciar)
+
+P: Para que serve o dup2 no tarifador?
+- Liga o pipe central->tarifador ao stdin e o tarifador->central ao
+  stdout do filho, antes do exec. Fecho os descritores originais:
+  se o pai ficasse com a ponta de escrita do pipe de entrada aberta
+  no filho, o tarifador nunca receberia EOF.
+
+P: Como funciona a instancia unica?
+- Ficheiro /tmp/entrega_so_central.lock criado com O_CREAT|O_EXCL
+  com o pid. Se ja existe, testo o pid com kill(pid,0): se vive,
+  informo e termino sem tocar nos recursos; se esta morto, o lock e
+  obsoleto e recria-se. (central.c: obter_instancia)
+- Limitacao honesta: janela minima de corrida se duas centrais
+  arrancarem exatamente ao mesmo tempo sobre um lock morto.
+
+P: Porque tens mutex no tarifador?
+- A consola e a thread do pipe podem tarifar ao mesmo tempo. A
+  comunicacao e linha a linha e sincrona; sem mutex as respostas
+  trocavam-se.
+
+P: Como funciona o gerador em background?
+- Valida tudo e confirma que a central existe ANTES do fork (para o
+  erro aparecer na consola); fork, o pai termina, o filho faz
+  setsid e redireciona stdio para /dev/null. Dorme em fatias de 1 s
+  e em cada uma tenta abrir o pipe da central (O_NONBLOCK): se
+  falhar, a central desapareceu e termina. SIGTERM termina-o.
+
+P: Como o estafeta atende teclado e central ao mesmo tempo?
+- Um unico processo com poll sobre stdin e sobre o pipe da central,
+  com timeout calculado para o proximo heartbeat. Acumulo o teclado
+  em buffer e so trato linhas completas (um read pode trazer meia
+  linha).
+
+P: O que e que o estafeta valida?
+- Quase nada: nao guarda estado sobre pedidos. So valida a sintaxe
+  local (aceita <id>, etc.). Todas as regras sao da central e as
+  respostas ja vem formatadas.
+
+P: Que mecanismos usaste e porque estao nas aulas?
+- pipe/fork/exec/dup2, named pipes (mkfifo/open/read/write),
+  sinais (sigaction, SIGINT, SIGPIPE, SIGTERM), threads, mutex e
+  variaveis de condicao, poll (so no estafeta/gerador), waitpid,
+  fcntl (FD_CLOEXEC e O_NONBLOCK). Confirma com a lista da aula se
+  houver duvida sobre pthread_cond_timedwait ou CLOCK_MONOTONIC.
+
+----------------------------------------------------------------
+6. DECISOES E JUSTIFICACOES (resumo para o relatorio / defesa)
+----------------------------------------------------------------
+- Central concorrente com threads em vez de processos: partilha
+  de estado para arbitrar aceitacoes com 1 mutex.
+- 1 thread por estafeta: atende aceitacoes "em paralelo" como o
+  enunciado descreve, sem usar select/poll.
+- Heartbeat bidirecional: 2 s de periodo, 6 s de timeout.
+- Escritas nao bloqueantes para a central nunca bloquear.
+- O_RDWR so no lado de leitura da central.
+- Arrays fixos (50 pedidos, 20 estafetas): simplificacao permitida.
+- Um unico dono por recurso: cada estafeta e libertado na sua
+  propria thread.
+
+----------------------------------------------------------------
+7. LIMITACOES (diz-as tu antes de perguntarem)
+----------------------------------------------------------------
+- Tarifador sincrono: se bloqueasse, bloqueava consola e pipe. O
+  enunciado garante que responde sempre.
+- Um unico mutex serializa tudo (adequado para 20 estafetas).
+- A central nao reenvia pedidos pendentes a um estafeta que fica
+  livre depois de "entregue".
+- Unicidade do o-meu-id entre geradores nao e verificada.
+- Mensagem de tipo desconhecido no pipe e ignorada.
+- Expulsao de estafetas (opcional) nao implementada.
+- Janela de corrida minima na deteccao de lock obsoleto.
+
+----------------------------------------------------------------
+8. DEMO (ordem sugerida, ~3 minutos)
+----------------------------------------------------------------
+Preparar: export CENTRAL_PIPE=/tmp/central_pipe   (todos os terminais)
+          make clean && make     (tarifador na pasta da central)
+Terminal 1: ./central -p 20
+Terminal 2: ./estafeta ana        Terminal 3: ./estafeta bruno
+1) No T1: "pedido isec casa 2"  -> aparece nos dois estafetas.
+2) Nos dois: "aceita 1" -> um fica, o outro "ja atribuido".
+3) T1: "estafetas" e "pedidos".
+4) ana: "estado", "entregue", "ganhos".  T1: "stats".
+5) Gerador: INTMIN=2 INTMAX=4 ./gerador 4  (mostra background)
+   Parar: pkill -TERM -f "gerador 4"
+6) Matar um estafeta (kill -9 <pid>) com entrega em curso:
+   central diz que desapareceu e conta "perdido".
+7) "sai" com entrega em curso -> volta a ser anunciado.
+8) T1: "encerra" -> estafetas terminam, ps sem processos,
+   ls /tmp sem ent_*, tc_pipe e lock.
+9) Segunda central: "central Ja em execucao."
+10) Tirar o tarifador da pasta: central informa e termina.
+
+----------------------------------------------------------------
+9. SOBRE AS FERRAMENTAS DE IA (o enunciado pede transparencia)
+----------------------------------------------------------------
+- Usei Gemini e Claude: correcao de erros, tarifador de teste,
+  discussao da arquitetura, escrita/revisao do codigo de pipes,
+  timeouts, estafeta e gerador, testes e relatorio.
+- Esta no relatorio (seccao 12 e Anexo A com os prompts).
+- Se me perguntarem sobre uma linha: explico-a, porque li e testei o
+  codigo. Se nao sei explicar uma parte, digo qual e e como a
+  confirmaria (ficheiro, funcao, teste).
+- Trabalho individual: 100% meu, contribuicoes externas = tarifador
+  dos docentes + ferramentas de IA.
+
+----------------------------------------------------------------
+10. CHECKLIST ANTES DE ENTREGAR / DEFENDER
+----------------------------------------------------------------
+- [ ] zip: so_2627_tp_entrega_<nome>_<numero>.zip (codigo, makefile,
+      relatorio PDF, declaracao de autoria)
+- [ ] make clean && make sem avisos, numa pasta limpa
+- [ ] ./central funciona com o tarifador na mesma pasta (ou BINDIR)
+- [ ] CENTRAL_PIPE definida em todos os terminais
+- [ ] Testei: 2 estafetas a aceitar, kill -9, sai, SIGINT, encerra,
+      segunda instancia, gerador
+- [ ] ps e ls /tmp limpos depois de encerrar
+- [ ] Sei explicar cada syscall usada (secao 5 deste guiao)
+- [ ] Sei dizer as limitacoes (secao 7)
